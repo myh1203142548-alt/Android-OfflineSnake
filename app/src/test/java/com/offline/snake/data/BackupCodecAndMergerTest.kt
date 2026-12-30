@@ -2,15 +2,22 @@ package com.offline.snake.data
 
 import com.offline.snake.model.BackupDecodeResult
 import com.offline.snake.model.BackupSnapshot
+import com.offline.snake.model.BonusFood
 import com.offline.snake.model.Difficulty
+import com.offline.snake.model.Direction
 import com.offline.snake.model.GameEndReason
 import com.offline.snake.model.GameMode
 import com.offline.snake.model.GameSettings
 import com.offline.snake.model.GameTheme
+import com.offline.snake.model.GridPoint
 import com.offline.snake.model.HighScoreStats
 import com.offline.snake.model.MatchRecord
 import com.offline.snake.model.RestoreStrategy
+import com.offline.snake.model.SavedGameSession
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -293,5 +300,96 @@ class BackupCodecAndMergerTest {
         val applyIncomingSettings = BackupMerger.apply(local, incoming, RestoreStrategy.OVERWRITE, restoreSettings = true)
         assertEquals(GameTheme.FRESH_LIGHT, applyIncomingSettings.settings.theme)
         assertEquals(GameMode.WRAP, applyIncomingSettings.settings.mode)
+    }
+
+    private fun sampleSavedGame(savedAt: Long = 1766305000000L, score: Int = 90): SavedGameSession =
+        SavedGameSession(
+            gridWidth = 18,
+            gridHeight = 18,
+            mode = GameMode.OBSTACLES,
+            difficulty = Difficulty.FAST,
+            snake = listOf(GridPoint(8, 9), GridPoint(7, 9), GridPoint(6, 9), GridPoint(5, 9)),
+            direction = Direction.UP,
+            food = GridPoint(12, 6),
+            bonusFood = BonusFood(GridPoint(2, 10), remainingTicks = 22, maxTicks = 36),
+            obstacles = linkedSetOf(GridPoint(3, 3), GridPoint(4, 3), GridPoint(8, 5)),
+            score = score,
+            applesEaten = 6,
+            bonusEaten = 1,
+            tickIntervalMs = 83L,
+            elapsedMs = 19400L,
+            initialModeBest = 70,
+            isNewRecordLive = true,
+            savedAt = savedAt
+        )
+
+    @Test
+    fun savedGameStandaloneJsonRoundTrip() {
+        val original = sampleSavedGame()
+        val encoded = BackupCodec.encodeSavedGameJson(original)
+        val decoded = BackupCodec.decodeSavedGameJson(encoded)
+        assertEquals(original, decoded)
+        assertNull(BackupCodec.decodeSavedGameJson("corrupted"))
+    }
+
+    @Test
+    fun backupWithSavedGameJsonAndMigrationCodeRoundTrip() {
+        val saved = sampleSavedGame()
+        val original = sampleSnapshot().copy(savedGame = saved)
+
+        val json = BackupCodec.encodeJson(original)
+        assertTrue(json.contains("\"savedGame\""))
+        val decodedJson = BackupCodec.decodeJson(json)
+        assertTrue("Expected Success, got $decodedJson", decodedJson is BackupDecodeResult.Success)
+        assertEquals(saved, (decodedJson as BackupDecodeResult.Success).snapshot.savedGame)
+
+        val code = BackupCodec.encodeMigrationCode(original)
+        val decodedCode = BackupCodec.decodeMigrationCode(code.chunked(28).joinToString("\n"))
+        assertTrue("Expected Success, got $decodedCode", decodedCode is BackupDecodeResult.Success)
+        assertEquals(saved, (decodedCode as BackupDecodeResult.Success).snapshot.savedGame)
+    }
+
+    @Test
+    fun checksumRejectsTamperedSavedGame() {
+        val original = sampleSnapshot().copy(savedGame = sampleSavedGame(score = 90))
+        val encoded = BackupCodec.encodeJson(original)
+        val tampered = encoded.replace("\"score\":90", "\"score\":999")
+        val decoded = BackupCodec.decodeJson(tampered)
+        assertTrue(decoded is BackupDecodeResult.Error)
+        assertTrue((decoded as BackupDecodeResult.Error).message.contains("校验失败"))
+    }
+
+    @Test
+    fun legacyV1BackupWithoutSavedGameStillDecodesAndValidates() {
+        val original = sampleSnapshot().copy(savedGame = null)
+        val encoded = BackupCodec.encodeJson(original)
+        assertFalse("savedGame field must be omitted when null for v1 compatibility", encoded.contains("\"savedGame\""))
+        val decoded = BackupCodec.decodeJson(encoded)
+        assertTrue(decoded is BackupDecodeResult.Success)
+        assertNull((decoded as BackupDecodeResult.Success).snapshot.savedGame)
+    }
+
+    @Test
+    fun mergeSelectsNewerSavedGameAndOverwriteReplacesIt() {
+        val older = sampleSavedGame(savedAt = 1000L, score = 50)
+        val newer = sampleSavedGame(savedAt = 2000L, score = 110)
+
+        val local = sampleSnapshot().copy(savedGame = older)
+        val incoming = sampleSnapshot().copy(savedGame = newer)
+        val merged = BackupMerger.apply(local, incoming, RestoreStrategy.MERGE, restoreSettings = false)
+        assertEquals(newer, merged.savedGame)
+
+        val incomingOlder = sampleSnapshot().copy(savedGame = older)
+        val localNewer = sampleSnapshot().copy(savedGame = newer)
+        val mergedKeepLocal = BackupMerger.apply(localNewer, incomingOlder, RestoreStrategy.MERGE, restoreSettings = false)
+        assertEquals(newer, mergedKeepLocal.savedGame)
+
+        val incomingNone = sampleSnapshot().copy(savedGame = null)
+        val mergedPreserveLocal = BackupMerger.apply(localNewer, incomingNone, RestoreStrategy.MERGE, restoreSettings = false)
+        assertNotNull(mergedPreserveLocal.savedGame)
+        assertEquals(newer, mergedPreserveLocal.savedGame)
+
+        val overwritten = BackupMerger.apply(localNewer, incomingNone, RestoreStrategy.OVERWRITE, restoreSettings = false)
+        assertNull(overwritten.savedGame)
     }
 }

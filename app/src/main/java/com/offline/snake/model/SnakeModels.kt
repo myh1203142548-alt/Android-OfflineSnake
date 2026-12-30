@@ -19,6 +19,13 @@ enum class Direction(val dx: Int, val dy: Int) {
     }
 
     fun isOpposite(other: Direction): Boolean = opposite() == other
+
+    fun chineseLabel(): String = when (this) {
+        UP -> "向上 ↑"
+        DOWN -> "向下 ↓"
+        LEFT -> "向左 ←"
+        RIGHT -> "向右 →"
+    }
 }
 
 enum class GameMode(val label: String, val description: String) {
@@ -133,4 +140,24 @@ data class SnakeGameState(
     val difficulty: Difficulty = Difficulty.NORMAL,
     val status: GameStatus = GameStatus.READY,
     val endReason: GameEndReason = GameEndReason.NONE
+)
+
+data class SavedGameSession(
+    val gridWidth: Int = 18,
+    val gridHeight: Int = 18,
+    val mode: GameMode,
+    val difficulty: Difficulty,
+    val snake: List<GridPoint>,
+    val direction: Direction,
+    val food: GridPoint,
+    val bonusFood: BonusFood? = null,
+    val obstacles: Set<GridPoint> = emptySet(),
+    val score: Int = 0,
+    val applesEaten: Int = 0,
+    val bonusEaten: Int = 0,
+    val tickIntervalMs: Long = Difficulty.NORMAL.baseTickMs,
+    val elapsedMs: Long = 0L,
+    val initialModeBest: Int = 0,
+    val isNewRecordLive: Boolean = false,
+    val savedAt: Long = 0L
 )

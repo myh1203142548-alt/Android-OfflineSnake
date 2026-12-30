@@ -7,6 +7,7 @@ import com.offline.snake.model.GameEndReason
 import com.offline.snake.model.GameMode
 import com.offline.snake.model.GameStatus
 import com.offline.snake.model.GridPoint
+import com.offline.snake.model.SavedGameSession
 import com.offline.snake.model.SnakeGameState
 import com.offline.snake.model.StepResult
 import com.offline.snake.model.TickEvent
@@ -243,6 +244,90 @@ class SnakeEngine(
         )
         currentState = updated
         return StepResult(state = updated, event = event, eventPosition = eventPosition)
+    }
+
+    fun createSessionSnapshot(
+        elapsedMs: Long,
+        initialModeBest: Int,
+        isNewRecordLive: Boolean,
+        savedAt: Long = System.currentTimeMillis()
+    ): SavedGameSession? {
+        val state = currentState
+        if (state.status != GameStatus.PLAYING && state.status != GameStatus.PAUSED) {
+            return null
+        }
+        val food = state.food ?: return null
+        return SavedGameSession(
+            gridWidth = gridWidth,
+            gridHeight = gridHeight,
+            mode = state.mode,
+            difficulty = state.difficulty,
+            snake = state.snake.toList(),
+            direction = state.direction,
+            food = food,
+            bonusFood = state.bonusFood,
+            obstacles = state.obstacles.toSet(),
+            score = state.score.coerceAtLeast(0),
+            applesEaten = state.applesEaten.coerceAtLeast(0),
+            bonusEaten = state.bonusEaten.coerceAtLeast(0),
+            tickIntervalMs = state.tickIntervalMs.coerceAtLeast(state.difficulty.minTickMs),
+            elapsedMs = elapsedMs.coerceAtLeast(0L),
+            initialModeBest = initialModeBest.coerceAtLeast(0),
+            isNewRecordLive = isNewRecordLive,
+            savedAt = savedAt.coerceAtLeast(0L)
+        )
+    }
+
+    fun restoreSession(session: SavedGameSession): SnakeGameState? {
+        if (session.gridWidth != gridWidth || session.gridHeight != gridHeight) return null
+        if (session.snake.size < 3) return null
+        if (session.score < 0 || session.applesEaten < 0 || session.bonusEaten < 0 || session.elapsedMs < 0L) {
+            return null
+        }
+        val inBounds: (GridPoint) -> Boolean = { pt ->
+            pt.x in 0 until gridWidth && pt.y in 0 until gridHeight
+        }
+        if (session.snake.any { !inBounds(it) }) return null
+        if (session.snake.distinct().size != session.snake.size) return null
+        val snakeSet = session.snake.toHashSet()
+        if (session.obstacles.any { !inBounds(it) || it in snakeSet }) return null
+        if (!inBounds(session.food) || session.food in snakeSet || session.food in session.obstacles) {
+            return null
+        }
+        val bonus = session.bonusFood
+        if (bonus != null) {
+            if (!inBounds(bonus.position) ||
+                bonus.position in snakeSet ||
+                bonus.position in session.obstacles ||
+                bonus.position == session.food ||
+                bonus.remainingTicks <= 0 ||
+                bonus.maxTicks <= 0
+            ) {
+                return null
+            }
+        }
+
+        val restored = SnakeGameState(
+            gridWidth = gridWidth,
+            gridHeight = gridHeight,
+            snake = session.snake.toList(),
+            previousSnake = session.snake.toList(),
+            direction = session.direction,
+            food = session.food,
+            bonusFood = bonus,
+            obstacles = session.obstacles.toSet(),
+            score = session.score,
+            applesEaten = session.applesEaten,
+            bonusEaten = session.bonusEaten,
+            tickIntervalMs = session.tickIntervalMs.coerceAtLeast(session.difficulty.minTickMs),
+            mode = session.mode,
+            difficulty = session.difficulty,
+            status = GameStatus.PAUSED,
+            endReason = GameEndReason.NONE
+        )
+        pendingDirections.clear()
+        currentState = restored
+        return restored
     }
 
     internal fun loadStateForTest(state: SnakeGameState) {

@@ -10,7 +10,8 @@ data class BackupSnapshot(
     val exportedAt: Long,
     val stats: HighScoreStats,
     val settings: GameSettings,
-    val history: List<MatchRecord>
+    val history: List<MatchRecord>,
+    val savedGame: SavedGameSession? = null
 ) {
     companion object {
         const val CURRENT_SCHEMA_VERSION = 1

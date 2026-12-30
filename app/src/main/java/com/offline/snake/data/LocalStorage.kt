@@ -11,6 +11,7 @@ import com.offline.snake.model.GameTheme
 import com.offline.snake.model.HighScoreStats
 import com.offline.snake.model.MatchRecord
 import com.offline.snake.model.RestoreStrategy
+import com.offline.snake.model.SavedGameSession
 
 class LocalStorage(context: Context) {
 
@@ -86,10 +87,33 @@ class LocalStorage(context: Context) {
     fun loadMatchHistory(): List<MatchRecord> =
         BackupCodec.decodeHistoryJson(prefs.getString(KEY_MATCH_HISTORY, null))
 
+    fun loadSavedGame(): SavedGameSession? =
+        BackupCodec.decodeSavedGameJson(prefs.getString(KEY_SAVED_GAME, null))
+
+    fun saveSavedGame(session: SavedGameSession, synchronous: Boolean = false) {
+        val editor = prefs.edit()
+            .putString(KEY_SAVED_GAME, BackupCodec.encodeSavedGameJson(session))
+        if (synchronous) {
+            editor.commit()
+        } else {
+            editor.apply()
+        }
+    }
+
+    fun clearSavedGame(synchronous: Boolean = false) {
+        val editor = prefs.edit().remove(KEY_SAVED_GAME)
+        if (synchronous) {
+            editor.commit()
+        } else {
+            editor.apply()
+        }
+    }
+
     fun hasAnyBattleData(): Boolean {
         return prefs.getInt(KEY_TOTAL_GAMES, 0) > 0 ||
             getOverallBest() > 0 ||
-            loadMatchHistory().isNotEmpty()
+            loadMatchHistory().isNotEmpty() ||
+            loadSavedGame() != null
     }
 
     fun updateHighScoreIfNeeded(mode: GameMode, difficulty: Difficulty, score: Int): Boolean {
@@ -144,7 +168,8 @@ class LocalStorage(context: Context) {
             exportedAt = nowMs,
             stats = stats,
             settings = settings,
-            history = history
+            history = history,
+            savedGame = loadSavedGame()
         )
     }
 
@@ -180,6 +205,12 @@ class LocalStorage(context: Context) {
             .putInt(KEY_TOTAL_VICTORIES, merged.stats.totalVictories)
             .putInt(KEY_BEST_LENGTH, merged.stats.bestLength.coerceAtLeast(3))
             .putString(KEY_MATCH_HISTORY, BackupCodec.encodeHistoryJson(merged.history))
+
+        if (merged.savedGame != null) {
+            editor.putString(KEY_SAVED_GAME, BackupCodec.encodeSavedGameJson(merged.savedGame))
+        } else {
+            editor.remove(KEY_SAVED_GAME)
+        }
 
         if (restoreSettings) {
             editor
@@ -250,6 +281,7 @@ class LocalStorage(context: Context) {
         private const val KEY_TOTAL_VICTORIES = "total_victories"
         private const val KEY_BEST_LENGTH = "best_length"
         private const val KEY_MATCH_HISTORY = "match_history_json"
+        private const val KEY_SAVED_GAME = "saved_game_json"
         private const val KEY_AUTO_BACKUP_URI = "auto_backup_uri"
         private const val KEY_LAST_AUTO_BACKUP_AT = "last_auto_backup_at"
     }

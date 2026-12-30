@@ -7,6 +7,7 @@ import com.offline.snake.model.GameEndReason
 import com.offline.snake.model.GameMode
 import com.offline.snake.model.GameStatus
 import com.offline.snake.model.GridPoint
+import com.offline.snake.model.SavedGameSession
 import com.offline.snake.model.SnakeGameState
 import com.offline.snake.model.TickEvent
 import org.junit.Assert.assertEquals
@@ -400,5 +401,94 @@ class SnakeEngineTest {
         assertEquals(16, result.state.snake.size)
         assertNull(result.state.food)
         assertNull(result.state.bonusFood)
+    }
+
+    @Test
+    fun createAndRestoreSessionPreservesFullBoardState() {
+        val engine = SnakeEngine(random = Random(20))
+        val initial = engine.reset(GameMode.OBSTACLES, Difficulty.FAST)
+        val snake = listOf(
+            GridPoint(8, 9), GridPoint(7, 9), GridPoint(6, 9), GridPoint(5, 9), GridPoint(4, 9)
+        )
+        val food = GridPoint(9, 9)
+        val bonus = BonusFood(GridPoint(11, 8), remainingTicks = 18, maxTicks = 36)
+        engine.loadStateForTest(
+            initial.copy(
+                snake = snake,
+                previousSnake = snake,
+                direction = Direction.RIGHT,
+                food = food,
+                bonusFood = bonus,
+                score = 60,
+                applesEaten = 6,
+                bonusEaten = 0,
+                tickIntervalMs = 88L,
+                status = GameStatus.PLAYING
+            )
+        )
+
+        val saved = engine.createSessionSnapshot(
+            elapsedMs = 14500L,
+            initialModeBest = 40,
+            isNewRecordLive = true,
+            savedAt = 1798000000000L
+        )
+        assertNotNull(saved)
+        assertEquals(GameMode.OBSTACLES, saved!!.mode)
+        assertEquals(Difficulty.FAST, saved.difficulty)
+        assertEquals(60, saved.score)
+        assertEquals(bonus, saved.bonusFood)
+        assertEquals(initial.obstacles, saved.obstacles)
+
+        val freshEngine = SnakeEngine(random = Random(21))
+        val restored = freshEngine.restoreSession(saved)
+        assertNotNull(restored)
+        assertEquals(GameStatus.PAUSED, restored!!.status)
+        assertEquals(snake, restored.snake)
+        assertEquals(food, restored.food)
+        assertEquals(bonus, restored.bonusFood)
+        assertEquals(initial.obstacles, restored.obstacles)
+        assertEquals(60, restored.score)
+        assertEquals(88L, restored.tickIntervalMs)
+
+        // Resuming and stepping eats the food right ahead cleanly
+        freshEngine.resume()
+        val next = freshEngine.step()
+        assertEquals(TickEvent.ATE_FOOD, next.event)
+        assertEquals(70, next.state.score)
+        assertEquals(6, next.state.snake.size)
+    }
+
+    @Test
+    fun restoreSessionRejectsInvalidSessions() {
+        val engine = SnakeEngine(gridWidth = 10, gridHeight = 10, random = Random(22))
+        val valid = SavedGameSession(
+            gridWidth = 10,
+            gridHeight = 10,
+            mode = GameMode.CLASSIC,
+            difficulty = Difficulty.NORMAL,
+            snake = listOf(GridPoint(5, 5), GridPoint(4, 5), GridPoint(3, 5)),
+            direction = Direction.RIGHT,
+            food = GridPoint(8, 8)
+        )
+        assertNotNull(engine.restoreSession(valid))
+
+        assertNull(engine.restoreSession(valid.copy(gridWidth = 18)))
+        assertNull(engine.restoreSession(valid.copy(snake = listOf(GridPoint(5, 5), GridPoint(4, 5)))))
+        assertNull(engine.restoreSession(valid.copy(snake = listOf(GridPoint(10, 5), GridPoint(9, 5), GridPoint(8, 5)))))
+        assertNull(engine.restoreSession(valid.copy(snake = listOf(GridPoint(5, 5), GridPoint(4, 5), GridPoint(5, 5)))))
+        assertNull(engine.restoreSession(valid.copy(food = GridPoint(5, 5))))
+        assertNull(engine.restoreSession(valid.copy(obstacles = setOf(GridPoint(4, 5)))))
+        assertNull(engine.restoreSession(valid.copy(obstacles = setOf(GridPoint(8, 8)))))
+        assertNull(
+            engine.restoreSession(
+                valid.copy(bonusFood = BonusFood(GridPoint(8, 8), remainingTicks = 5, maxTicks = 36))
+            )
+        )
+        assertNull(
+            engine.restoreSession(
+                valid.copy(bonusFood = BonusFood(GridPoint(2, 2), remainingTicks = 0, maxTicks = 36))
+            )
+        )
     }
 }

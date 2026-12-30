@@ -24,6 +24,7 @@ import com.offline.snake.model.HighScoreStats
 import com.offline.snake.model.MatchRecord
 import com.offline.snake.model.PendingRestorePreview
 import com.offline.snake.model.RestoreStrategy
+import com.offline.snake.model.SavedGameSession
 import com.offline.snake.model.SnakeGameState
 import com.offline.snake.model.TickEvent
 import kotlinx.coroutines.Dispatchers
@@ -56,6 +57,9 @@ data class SnakeUiState(
     val settings: GameSettings,
     val stats: HighScoreStats,
     val matchHistory: List<MatchRecord> = emptyList(),
+    val savedGame: SavedGameSession? = null,
+    val isRestoredSession: Boolean = false,
+    val resumeCountdown: Int? = null,
     val tickProgress: Float = 1f,
     val particles: List<BurstParticle> = emptyList(),
     val showSettings: Boolean = false,
@@ -75,40 +79,90 @@ class SnakeViewModel(application: Application) : AndroidViewModel(application) {
 
     private var initialModeBest: Int = 0
     private var gameLoopJob: Job? = null
+    private var countdownJob: Job? = null
     private var accumulatorMs: Long = 0L
     private var matchElapsedMs: Long = 0L
+    private var lastCheckpointMs: Long = 0L
 
     private val _uiState: MutableStateFlow<SnakeUiState>
     val uiState: StateFlow<SnakeUiState>
 
     init {
-        val settings = storage.loadSettings()
-        val initialState = engine.reset(settings.mode, settings.difficulty)
-        val stats = storage.getStats(settings.mode, settings.difficulty)
+        val storedSettings = storage.loadSettings()
         val history = storage.loadMatchHistory()
-        initialModeBest = stats.currentModeBest
-        _uiState = MutableStateFlow(
-            SnakeUiState(
-                gameState = initialState,
-                settings = settings,
-                stats = stats,
-                matchHistory = history,
-                tickProgress = 1f,
-                particles = emptyList(),
-                showSettings = false,
-                showBackupSheet = false,
-                autoBackupStatus = buildAutoBackupStatus(settings.autoBackupEnabled),
-                pendingRestore = null,
-                feedbackMessage = null,
-                isNewRecordLive = false
+        val saved = storage.loadSavedGame()
+        val restoredState = if (saved != null) engine.restoreSession(saved) else null
+
+        if (saved != null && restoredState != null) {
+            val effectiveSettings = storedSettings.copy(
+                mode = saved.mode,
+                difficulty = saved.difficulty
             )
-        )
+            if (effectiveSettings != storedSettings) {
+                storage.saveSettings(effectiveSettings)
+            }
+            val stats = storage.getStats(saved.mode, saved.difficulty)
+            initialModeBest = maxOf(saved.initialModeBest, stats.currentModeBest)
+            matchElapsedMs = saved.elapsedMs
+            lastCheckpointMs = saved.elapsedMs
+            _uiState = MutableStateFlow(
+                SnakeUiState(
+                    gameState = restoredState,
+                    settings = effectiveSettings,
+                    stats = stats,
+                    matchHistory = history,
+                    savedGame = saved,
+                    isRestoredSession = true,
+                    resumeCountdown = null,
+                    tickProgress = 1f,
+                    particles = emptyList(),
+                    showSettings = false,
+                    showBackupSheet = false,
+                    autoBackupStatus = buildAutoBackupStatus(effectiveSettings.autoBackupEnabled),
+                    pendingRestore = null,
+                    feedbackMessage = null,
+                    isNewRecordLive = saved.isNewRecordLive
+                )
+            )
+        } else {
+            if (saved != null) {
+                storage.clearSavedGame()
+            }
+            val initialState = engine.reset(storedSettings.mode, storedSettings.difficulty)
+            val stats = storage.getStats(storedSettings.mode, storedSettings.difficulty)
+            initialModeBest = stats.currentModeBest
+            _uiState = MutableStateFlow(
+                SnakeUiState(
+                    gameState = initialState,
+                    settings = storedSettings,
+                    stats = stats,
+                    matchHistory = history,
+                    savedGame = null,
+                    isRestoredSession = false,
+                    resumeCountdown = null,
+                    tickProgress = 1f,
+                    particles = emptyList(),
+                    showSettings = false,
+                    showBackupSheet = false,
+                    autoBackupStatus = buildAutoBackupStatus(storedSettings.autoBackupEnabled),
+                    pendingRestore = null,
+                    feedbackMessage = null,
+                    isNewRecordLive = false
+                )
+            )
+        }
         uiState = _uiState.asStateFlow()
     }
 
     fun onDirection(direction: Direction) {
         val current = _uiState.value
         if (current.showSettings || current.showBackupSheet) return
+        if (current.resumeCountdown != null) {
+            if (engine.enqueueDirection(direction)) {
+                soundEngine.play(SoundEffect.TURN, current.settings.soundEnabled)
+            }
+            return
+        }
         val wasReady = current.gameState.status == GameStatus.READY
         val accepted = engine.handleDirectionInput(direction)
         if (!accepted) return
@@ -117,12 +171,17 @@ class SnakeViewModel(application: Application) : AndroidViewModel(application) {
         if (wasReady && updatedState.status == GameStatus.PLAYING) {
             accumulatorMs = 0L
             matchElapsedMs = 0L
+            lastCheckpointMs = 0L
+            storage.clearSavedGame()
             _uiState.update {
                 it.copy(
                     gameState = updatedState,
+                    savedGame = null,
+                    isRestoredSession = false,
                     tickProgress = 0f
                 )
             }
+            persistCurrentSession(synchronous = false)
             soundEngine.play(SoundEffect.TURN, current.settings.soundEnabled)
             startLoop()
         } else {
@@ -133,33 +192,41 @@ class SnakeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startGame() {
         val current = _uiState.value
-        if (current.gameState.status == GameStatus.READY) {
-            accumulatorMs = 0L
-            matchElapsedMs = 0L
-            val started = engine.startIfReady()
-            _uiState.update {
-                it.copy(
-                    gameState = started,
-                    tickProgress = 0f,
-                    showSettings = false,
-                    showBackupSheet = false
-                )
+        when (current.gameState.status) {
+            GameStatus.READY -> {
+                cancelCountdown()
+                accumulatorMs = 0L
+                matchElapsedMs = 0L
+                lastCheckpointMs = 0L
+                storage.clearSavedGame()
+                val started = engine.startIfReady()
+                _uiState.update {
+                    it.copy(
+                        gameState = started,
+                        savedGame = null,
+                        isRestoredSession = false,
+                        resumeCountdown = null,
+                        tickProgress = 0f,
+                        showSettings = false,
+                        showBackupSheet = false
+                    )
+                }
+                persistCurrentSession(synchronous = false)
+                startLoop()
             }
-            startLoop()
-        } else if (current.gameState.status == GameStatus.PAUSED) {
-            resumeGame()
-        } else if (
-            current.gameState.status == GameStatus.GAME_OVER ||
-            current.gameState.status == GameStatus.VICTORY
-        ) {
-            restartGame(autoStart = true)
+            GameStatus.PAUSED -> resumeGame()
+            GameStatus.GAME_OVER, GameStatus.VICTORY -> restartGame(autoStart = true)
+            GameStatus.PLAYING -> Unit
         }
     }
 
     fun restartGame(autoStart: Boolean = true) {
+        cancelCountdown()
         stopLoop()
         accumulatorMs = 0L
         matchElapsedMs = 0L
+        lastCheckpointMs = 0L
+        storage.clearSavedGame()
         val settings = _uiState.value.settings
         val freshStats = storage.getStats(settings.mode, settings.difficulty)
         initialModeBest = freshStats.currentModeBest
@@ -169,6 +236,9 @@ class SnakeViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 gameState = state,
                 stats = freshStats,
+                savedGame = null,
+                isRestoredSession = false,
+                resumeCountdown = null,
                 tickProgress = if (autoStart) 0f else 1f,
                 particles = emptyList(),
                 showSettings = false,
@@ -177,13 +247,18 @@ class SnakeViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         if (autoStart) {
+            persistCurrentSession(synchronous = false)
             startLoop()
         }
     }
 
     fun togglePause() {
-        val status = _uiState.value.gameState.status
-        when (status) {
+        val current = _uiState.value
+        if (current.resumeCountdown != null) {
+            pauseGame()
+            return
+        }
+        when (current.gameState.status) {
             GameStatus.PLAYING -> pauseGame()
             GameStatus.PAUSED -> resumeGame()
             GameStatus.READY -> startGame()
@@ -191,28 +266,100 @@ class SnakeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun pauseGame() {
-        if (engine.currentState.status != GameStatus.PLAYING) return
-        stopLoop()
-        val paused = engine.pause()
-        _uiState.update { it.copy(gameState = paused) }
-    }
-
-    fun resumeGame() {
-        if (engine.currentState.status != GameStatus.PAUSED) return
-        if (_uiState.value.showSettings || _uiState.value.showBackupSheet) return
-        val resumed = engine.resume()
-        _uiState.update { it.copy(gameState = resumed) }
-        startLoop()
-    }
-
-    fun pauseForBackground() {
-        if (engine.currentState.status == GameStatus.PLAYING) {
-            pauseGame()
+    fun pauseGame(isBackground: Boolean = false) {
+        cancelCountdown()
+        val currentStatus = engine.currentState.status
+        if (currentStatus == GameStatus.PLAYING) {
+            stopLoop()
+            val paused = engine.pause()
+            _uiState.update { it.copy(gameState = paused, resumeCountdown = null) }
+            persistCurrentSession(synchronous = isBackground)
+            if (isBackground &&
+                _uiState.value.settings.autoBackupEnabled &&
+                backupManager.isAutoBackupSupported() &&
+                _uiState.value.savedGame != null
+            ) {
+                syncAutoBackup(silent = true)
+            }
+        } else if (isBackground && currentStatus == GameStatus.PAUSED) {
+            persistCurrentSession(synchronous = true)
+            if (_uiState.value.settings.autoBackupEnabled &&
+                backupManager.isAutoBackupSupported() &&
+                _uiState.value.savedGame != null
+            ) {
+                syncAutoBackup(silent = true)
+            }
         }
     }
 
+    fun resumeGame() {
+        val current = _uiState.value
+        if (engine.currentState.status != GameStatus.PAUSED) return
+        if (current.showSettings || current.showBackupSheet) return
+        if (current.resumeCountdown != null) return
+
+        if (current.isRestoredSession) {
+            startResumeCountdown()
+        } else {
+            val resumed = engine.resume()
+            _uiState.update { it.copy(gameState = resumed) }
+            startLoop()
+        }
+    }
+
+    fun resumeSavedGame() {
+        val current = _uiState.value
+        val saved = current.savedGame ?: storage.loadSavedGame() ?: return
+        val restored = engine.restoreSession(saved)
+        if (restored == null) {
+            storage.clearSavedGame()
+            _uiState.update {
+                it.copy(
+                    savedGame = null,
+                    isRestoredSession = false,
+                    feedbackMessage = "残局存档已损坏，请开始新对局"
+                )
+            }
+            return
+        }
+        cancelCountdown()
+        stopLoop()
+        accumulatorMs = 0L
+        matchElapsedMs = saved.elapsedMs
+        lastCheckpointMs = saved.elapsedMs
+        val updatedSettings = current.settings.copy(
+            mode = saved.mode,
+            difficulty = saved.difficulty
+        )
+        if (updatedSettings != current.settings) {
+            storage.saveSettings(updatedSettings)
+        }
+        val stats = storage.getStats(saved.mode, saved.difficulty)
+        initialModeBest = maxOf(saved.initialModeBest, stats.currentModeBest)
+        _uiState.update {
+            it.copy(
+                gameState = restored,
+                settings = updatedSettings,
+                stats = stats,
+                savedGame = saved,
+                isRestoredSession = true,
+                resumeCountdown = null,
+                tickProgress = 1f,
+                particles = emptyList(),
+                showSettings = false,
+                showBackupSheet = false,
+                isNewRecordLive = saved.isNewRecordLive
+            )
+        }
+        startResumeCountdown()
+    }
+
+    fun pauseForBackground() {
+        pauseGame(isBackground = true)
+    }
+
     fun openSettings() {
+        cancelCountdown()
         if (engine.currentState.status == GameStatus.PLAYING) {
             pauseGame()
         }
@@ -221,6 +368,7 @@ class SnakeViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 showSettings = true,
                 showBackupSheet = false,
+                resumeCountdown = null,
                 stats = storage.getStats(settings.mode, settings.difficulty),
                 matchHistory = storage.loadMatchHistory()
             )
@@ -232,6 +380,7 @@ class SnakeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openBackupSheet() {
+        cancelCountdown()
         if (engine.currentState.status == GameStatus.PLAYING) {
             pauseGame()
         }
@@ -240,8 +389,10 @@ class SnakeViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 showSettings = false,
                 showBackupSheet = true,
+                resumeCountdown = null,
                 stats = storage.getStats(settings.mode, settings.difficulty),
                 matchHistory = storage.loadMatchHistory(),
+                savedGame = storage.loadSavedGame(),
                 autoBackupStatus = buildAutoBackupStatus(settings.autoBackupEnabled)
             )
         }
@@ -318,9 +469,12 @@ class SnakeViewModel(application: Application) : AndroidViewModel(application) {
             }
             return
         }
+        if (engine.currentState.status == GameStatus.PLAYING || engine.currentState.status == GameStatus.PAUSED) {
+            persistCurrentSession(synchronous = true)
+        }
         if (!storage.hasAnyBattleData()) {
             _uiState.update {
-                it.copy(feedbackMessage = "暂无对战数据，完成一局后再备份")
+                it.copy(feedbackMessage = "暂无对战数据，完成一局或开始对局后再备份")
             }
             return
         }
@@ -330,6 +484,9 @@ class SnakeViewModel(application: Application) : AndroidViewModel(application) {
     fun defaultExportFileName(): String = backupManager.defaultExportFileName()
 
     fun exportBackupToUri(uri: Uri) {
+        if (engine.currentState.status == GameStatus.PLAYING || engine.currentState.status == GameStatus.PAUSED) {
+            persistCurrentSession(synchronous = true)
+        }
         val snapshot = storage.createBackupSnapshot()
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
@@ -348,9 +505,12 @@ class SnakeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun prepareShareBackup(onReady: (Uri) -> Unit) {
+        if (engine.currentState.status == GameStatus.PLAYING || engine.currentState.status == GameStatus.PAUSED) {
+            persistCurrentSession(synchronous = true)
+        }
         if (!storage.hasAnyBattleData()) {
             _uiState.update {
-                it.copy(feedbackMessage = "暂无对战数据，完成一局后再分享")
+                it.copy(feedbackMessage = "暂无对战数据，完成一局或开始对局后再分享")
             }
             return
         }
@@ -370,9 +530,12 @@ class SnakeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun buildMigrationCode(): String? {
+        if (engine.currentState.status == GameStatus.PLAYING || engine.currentState.status == GameStatus.PAUSED) {
+            persistCurrentSession(synchronous = true)
+        }
         if (!storage.hasAnyBattleData()) {
             _uiState.update {
-                it.copy(feedbackMessage = "暂无对战数据，完成一局后再生成口令")
+                it.copy(feedbackMessage = "暂无对战数据，完成一局或开始对局后再生成口令")
             }
             return null
         }
@@ -425,50 +588,92 @@ class SnakeViewModel(application: Application) : AndroidViewModel(application) {
     fun confirmRestore(strategy: RestoreStrategy, restoreSettings: Boolean) {
         val pending = _uiState.value.pendingRestore ?: return
         val prevSettings = _uiState.value.settings
+        cancelCountdown()
+        stopLoop()
         storage.applyBackupSnapshot(
             snapshot = pending.snapshot,
             strategy = strategy,
             restoreSettings = restoreSettings
         )
-        val updatedSettings = storage.loadSettings()
-        val updatedStats = storage.getStats(updatedSettings.mode, updatedSettings.difficulty)
+        var updatedSettings = storage.loadSettings()
         val updatedHistory = storage.loadMatchHistory()
-        initialModeBest = updatedStats.currentModeBest
+        val restoredSaved = storage.loadSavedGame()
+        val restoredState = if (restoredSaved != null) engine.restoreSession(restoredSaved) else null
 
-        val modeOrDiffChanged =
-            updatedSettings.mode != prevSettings.mode ||
-                updatedSettings.difficulty != prevSettings.difficulty
-
-        if (modeOrDiffChanged) {
-            stopLoop()
+        if (restoredSaved != null && restoredState != null) {
+            updatedSettings = updatedSettings.copy(
+                mode = restoredSaved.mode,
+                difficulty = restoredSaved.difficulty
+            )
+            storage.saveSettings(updatedSettings)
+            val updatedStats = storage.getStats(restoredSaved.mode, restoredSaved.difficulty)
+            initialModeBest = maxOf(restoredSaved.initialModeBest, updatedStats.currentModeBest)
+            matchElapsedMs = restoredSaved.elapsedMs
+            lastCheckpointMs = restoredSaved.elapsedMs
             accumulatorMs = 0L
-            matchElapsedMs = 0L
-            val resetState = engine.reset(updatedSettings.mode, updatedSettings.difficulty)
             _uiState.update {
                 it.copy(
-                    gameState = resetState,
+                    gameState = restoredState,
                     settings = updatedSettings,
                     stats = updatedStats,
                     matchHistory = updatedHistory,
+                    savedGame = restoredSaved,
+                    isRestoredSession = true,
+                    resumeCountdown = null,
                     tickProgress = 1f,
                     particles = emptyList(),
-                    isNewRecordLive = false,
+                    isNewRecordLive = restoredSaved.isNewRecordLive,
                     pendingRestore = null,
                     autoBackupStatus = buildAutoBackupStatus(updatedSettings.autoBackupEnabled),
-                    feedbackMessage = "已成功恢复对战数据（${updatedStats.totalGames} 局记录）"
+                    feedbackMessage = "已恢复对战数据与未完残局"
                 )
             }
         } else {
-            _uiState.update {
-                it.copy(
-                    settings = updatedSettings,
-                    stats = updatedStats,
-                    matchHistory = updatedHistory,
-                    isNewRecordLive = false,
-                    pendingRestore = null,
-                    autoBackupStatus = buildAutoBackupStatus(updatedSettings.autoBackupEnabled),
-                    feedbackMessage = "已成功恢复对战数据（${updatedStats.totalGames} 局记录）"
-                )
+            if (restoredSaved != null) {
+                storage.clearSavedGame()
+            }
+            val updatedStats = storage.getStats(updatedSettings.mode, updatedSettings.difficulty)
+            initialModeBest = updatedStats.currentModeBest
+            val modeOrDiffChanged =
+                updatedSettings.mode != prevSettings.mode ||
+                    updatedSettings.difficulty != prevSettings.difficulty
+            if (modeOrDiffChanged) {
+                accumulatorMs = 0L
+                matchElapsedMs = 0L
+                lastCheckpointMs = 0L
+                val resetState = engine.reset(updatedSettings.mode, updatedSettings.difficulty)
+                _uiState.update {
+                    it.copy(
+                        gameState = resetState,
+                        settings = updatedSettings,
+                        stats = updatedStats,
+                        matchHistory = updatedHistory,
+                        savedGame = null,
+                        isRestoredSession = false,
+                        resumeCountdown = null,
+                        tickProgress = 1f,
+                        particles = emptyList(),
+                        isNewRecordLive = false,
+                        pendingRestore = null,
+                        autoBackupStatus = buildAutoBackupStatus(updatedSettings.autoBackupEnabled),
+                        feedbackMessage = "已成功恢复对战数据（${updatedStats.totalGames} 局记录）"
+                    )
+                }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        settings = updatedSettings,
+                        stats = updatedStats,
+                        matchHistory = updatedHistory,
+                        savedGame = null,
+                        isRestoredSession = false,
+                        resumeCountdown = null,
+                        isNewRecordLive = false,
+                        pendingRestore = null,
+                        autoBackupStatus = buildAutoBackupStatus(updatedSettings.autoBackupEnabled),
+                        feedbackMessage = "已成功恢复对战数据（${updatedStats.totalGames} 局记录）"
+                    )
+                }
             }
         }
 
@@ -502,6 +707,50 @@ class SnakeViewModel(application: Application) : AndroidViewModel(application) {
                 feedbackMessage = "已清空本地战绩与历史对局"
             )
         }
+    }
+
+    private fun startResumeCountdown() {
+        cancelCountdown()
+        if (engine.currentState.status != GameStatus.PAUSED) return
+        if (_uiState.value.showSettings || _uiState.value.showBackupSheet) return
+        countdownJob = viewModelScope.launch {
+            for (count in 3 downTo 1) {
+                if (!isActive || engine.currentState.status != GameStatus.PAUSED) return@launch
+                if (_uiState.value.showSettings || _uiState.value.showBackupSheet) return@launch
+                _uiState.update { it.copy(resumeCountdown = count) }
+                delay(COUNTDOWN_STEP_MS)
+            }
+            if (!isActive || engine.currentState.status != GameStatus.PAUSED) return@launch
+            if (_uiState.value.showSettings || _uiState.value.showBackupSheet) return@launch
+            accumulatorMs = 0L
+            val resumed = engine.resume()
+            _uiState.update {
+                it.copy(
+                    gameState = resumed,
+                    resumeCountdown = null,
+                    isRestoredSession = false,
+                    tickProgress = 0f
+                )
+            }
+            countdownJob = null
+            startLoop()
+        }
+    }
+
+    private fun cancelCountdown() {
+        countdownJob?.cancel()
+        countdownJob = null
+    }
+
+    private fun persistCurrentSession(synchronous: Boolean) {
+        val snap = engine.createSessionSnapshot(
+            elapsedMs = matchElapsedMs,
+            initialModeBest = initialModeBest,
+            isNewRecordLive = _uiState.value.isNewRecordLive
+        ) ?: return
+        storage.saveSavedGame(snap, synchronous = synchronous)
+        lastCheckpointMs = matchElapsedMs
+        _uiState.update { it.copy(savedGame = snap) }
     }
 
     private fun syncAutoBackup(silent: Boolean) {
@@ -542,17 +791,24 @@ class SnakeViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     private fun resetForSettingsChange(updatedSettings: GameSettings) {
+        cancelCountdown()
         stopLoop()
         accumulatorMs = 0L
         matchElapsedMs = 0L
+        lastCheckpointMs = 0L
         val freshState = engine.reset(updatedSettings.mode, updatedSettings.difficulty)
         val freshStats = storage.getStats(updatedSettings.mode, updatedSettings.difficulty)
         initialModeBest = freshStats.currentModeBest
+        // Preserve any existing savedGame so switching mode/difficulty to browse doesn't silently delete it
+        val existingSaved = _uiState.value.savedGame ?: storage.loadSavedGame()
         _uiState.update {
             it.copy(
                 gameState = freshState,
                 settings = updatedSettings,
                 stats = freshStats,
+                savedGame = existingSaved,
+                isRestoredSession = false,
+                resumeCountdown = null,
                 tickProgress = 1f,
                 particles = emptyList(),
                 isNewRecordLive = false
@@ -586,6 +842,7 @@ class SnakeViewModel(application: Application) : AndroidViewModel(application) {
                 val autoBackupEnabled = _uiState.value.settings.autoBackupEnabled
                 var ended = false
                 var completedMatch = false
+                var ateSomething = false
 
                 while (accumulatorMs >= tickInterval && !ended) {
                     accumulatorMs -= tickInterval
@@ -608,6 +865,7 @@ class SnakeViewModel(application: Application) : AndroidViewModel(application) {
                                 tickState.score
                             )
                             stats = storage.getStats(tickState.mode, tickState.difficulty)
+                            ateSomething = true
                         }
                         TickEvent.ATE_BONUS -> {
                             soundEngine.play(SoundEffect.BONUS, soundEnabled)
@@ -623,6 +881,7 @@ class SnakeViewModel(application: Application) : AndroidViewModel(application) {
                                 tickState.score
                             )
                             stats = storage.getStats(tickState.mode, tickState.difficulty)
+                            ateSomething = true
                         }
                         TickEvent.GAME_OVER -> {
                             soundEngine.play(SoundEffect.GAME_OVER, soundEnabled)
@@ -630,6 +889,7 @@ class SnakeViewModel(application: Application) : AndroidViewModel(application) {
                                 isNewRecordLive = true
                             }
                             val record = createMatchRecord(tickState, isNewRecordLive)
+                            storage.clearSavedGame()
                             storage.recordMatchCompleted(record)
                             stats = storage.getStats(tickState.mode, tickState.difficulty)
                             matchHistory = storage.loadMatchHistory()
@@ -645,6 +905,7 @@ class SnakeViewModel(application: Application) : AndroidViewModel(application) {
                                 isNewRecordLive = true
                             }
                             val record = createMatchRecord(tickState, isNewRecordLive)
+                            storage.clearSavedGame()
                             storage.recordMatchCompleted(record)
                             stats = storage.getStats(tickState.mode, tickState.difficulty)
                             matchHistory = storage.loadMatchHistory()
@@ -666,10 +927,16 @@ class SnakeViewModel(application: Application) : AndroidViewModel(application) {
                         gameState = tickState,
                         stats = stats,
                         matchHistory = matchHistory,
+                        savedGame = if (ended) null else it.savedGame,
+                        isRestoredSession = if (ended) false else it.isRestoredSession,
                         tickProgress = progress,
                         particles = particles,
                         isNewRecordLive = isNewRecordLive
                     )
+                }
+
+                if (!ended && (ateSomething || matchElapsedMs - lastCheckpointMs >= CHECKPOINT_INTERVAL_MS)) {
+                    persistCurrentSession(synchronous = false)
                 }
 
                 if (completedMatch && autoBackupEnabled && backupManager.isAutoBackupSupported()) {
@@ -750,6 +1017,10 @@ class SnakeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        cancelCountdown()
+        if (engine.currentState.status == GameStatus.PLAYING || engine.currentState.status == GameStatus.PAUSED) {
+            persistCurrentSession(synchronous = true)
+        }
         stopLoop()
         soundEngine.release()
         super.onCleared()
@@ -758,5 +1029,7 @@ class SnakeViewModel(application: Application) : AndroidViewModel(application) {
     companion object {
         private const val FRAME_DELAY_MS = 16L
         private const val MAX_FRAME_DELTA_MS = 100L
+        private const val CHECKPOINT_INTERVAL_MS = 3000L
+        private const val COUNTDOWN_STEP_MS = 450L
     }
 }

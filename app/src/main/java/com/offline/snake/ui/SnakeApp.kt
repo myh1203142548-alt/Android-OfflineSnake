@@ -91,6 +91,7 @@ fun SnakeApp(viewModel: SnakeViewModel) {
             onDirection = viewModel::onDirection,
             onStart = viewModel::startGame,
             onResume = viewModel::resumeGame,
+            onResumeSavedGame = viewModel::resumeSavedGame,
             onRestart = { viewModel.restartGame(autoStart = true) },
             onTogglePause = viewModel::togglePause,
             onToggleSound = { viewModel.setSoundEnabled(!uiState.settings.soundEnabled) },
@@ -160,6 +161,7 @@ fun SnakeScreen(
     onDirection: (Direction) -> Unit,
     onStart: () -> Unit,
     onResume: () -> Unit,
+    onResumeSavedGame: () -> Unit,
     onRestart: () -> Unit,
     onTogglePause: () -> Unit,
     onToggleSound: () -> Unit,
@@ -228,6 +230,9 @@ fun SnakeScreen(
                 settings = uiState.settings,
                 stats = uiState.stats,
                 isNewRecordLive = uiState.isNewRecordLive,
+                isRestoredSession = uiState.isRestoredSession,
+                resumeCountdown = uiState.resumeCountdown,
+                savedGame = uiState.savedGame,
                 onToggleSound = onToggleSound,
                 onTogglePause = onTogglePause,
                 onOpenBackup = onOpenBackup,
@@ -251,8 +256,12 @@ fun SnakeScreen(
                         BoardOverlay(
                             gameState = uiState.gameState,
                             isNewRecordLive = uiState.isNewRecordLive,
+                            savedGame = uiState.savedGame,
+                            isRestoredSession = uiState.isRestoredSession,
+                            resumeCountdown = uiState.resumeCountdown,
                             onStart = onStart,
                             onResume = onResume,
+                            onResumeSavedGame = onResumeSavedGame,
                             onRestart = onRestart,
                             onOpenSettings = onOpenSettings
                         )
@@ -324,6 +333,7 @@ fun SnakeScreen(
         BackupMigrationSheet(
             stats = uiState.stats,
             history = uiState.matchHistory,
+            savedGame = uiState.savedGame,
             autoBackupStatus = uiState.autoBackupStatus,
             pendingRestore = uiState.pendingRestore,
             onDismiss = onCloseBackup,
@@ -362,7 +372,7 @@ private fun PreviewScreen(theme: GameTheme) {
     OfflineSnakeTheme(theme) {
         SnakeScreen(
             uiState = previewUiState(theme),
-            onDirection = {}, onStart = {}, onResume = {}, onRestart = {},
+            onDirection = {}, onStart = {}, onResume = {}, onResumeSavedGame = {}, onRestart = {},
             onTogglePause = {}, onToggleSound = {}, onOpenBackup = {}, onCloseBackup = {},
             onOpenSettings = {}, onCloseSettings = {}, onSelectMode = {},
             onSelectDifficulty = {}, onSelectTheme = {}, onToggleDPad = {},

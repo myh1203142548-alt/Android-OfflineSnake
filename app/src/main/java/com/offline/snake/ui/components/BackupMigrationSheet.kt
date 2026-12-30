@@ -60,6 +60,7 @@ import com.offline.snake.model.HighScoreStats
 import com.offline.snake.model.MatchRecord
 import com.offline.snake.model.PendingRestorePreview
 import com.offline.snake.model.RestoreStrategy
+import com.offline.snake.model.SavedGameSession
 import com.offline.snake.ui.theme.LocalSnakePalette
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -70,6 +71,7 @@ import java.util.Locale
 fun BackupMigrationSheet(
     stats: HighScoreStats,
     history: List<MatchRecord>,
+    savedGame: SavedGameSession?,
     autoBackupStatus: AutoBackupStatus,
     pendingRestore: PendingRestorePreview?,
     onDismiss: () -> Unit,
@@ -134,6 +136,17 @@ fun BackupMigrationSheet(
                 Text(
                     text = backupTimeText,
                     color = if (autoBackupStatus.lastBackupAt > 0L) palette.accent else palette.textSecondary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Spacer(modifier = Modifier.height(3.dp))
+                Text(
+                    text = if (savedGame != null) {
+                        "未完残局：${savedGame.mode.label} · ${savedGame.score}分（长${savedGame.snake.size}）"
+                    } else {
+                        "未完残局：无"
+                    },
+                    color = if (savedGame != null) palette.accent else palette.textSecondary,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Medium
                 )
@@ -562,6 +575,17 @@ private fun RestorePreviewDialog(
                             OverviewStat("历史对局", "${snap.history.size} 条", Modifier.weight(1f))
                             OverviewStat("模式纪录", "${snap.stats.modeBests.size} 项", Modifier.weight(1f))
                         }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = if (snap.savedGame != null) {
+                                "包含未完残局：${snap.savedGame.mode.label} · ${snap.savedGame.score}分（长${snap.savedGame.snake.size}）"
+                            } else {
+                                "未完残局：无"
+                            },
+                            color = if (snap.savedGame != null) palette.accent else palette.textSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium
+                        )
                     }
                 }
 

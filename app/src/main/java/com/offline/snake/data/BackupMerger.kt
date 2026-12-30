@@ -43,7 +43,8 @@ object BackupMerger {
                 exportedAt = maxOf(local.exportedAt, incoming.exportedAt),
                 stats = sanitizedStats,
                 settings = targetSettings,
-                history = normalizedHistory
+                history = normalizedHistory,
+                savedGame = incoming.savedGame
             )
         }
 
@@ -95,6 +96,13 @@ object BackupMerger {
         )
         val currentModeKey = BackupCodec.modeBestKey(targetSettings.mode, targetSettings.difficulty)
 
+        val mergedSavedGame = when {
+            local.savedGame == null -> incoming.savedGame
+            incoming.savedGame == null -> local.savedGame
+            incoming.savedGame.savedAt >= local.savedGame.savedAt -> incoming.savedGame
+            else -> local.savedGame
+        }
+
         return BackupSnapshot(
             schemaVersion = BackupSnapshot.CURRENT_SCHEMA_VERSION,
             exportedAt = maxOf(local.exportedAt, incoming.exportedAt),
@@ -109,7 +117,8 @@ object BackupMerger {
                 modeBests = mergedModeBests
             ),
             settings = targetSettings,
-            history = mergedHistory
+            history = mergedHistory,
+            savedGame = mergedSavedGame
         )
     }
 }

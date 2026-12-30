@@ -41,6 +41,7 @@ import androidx.compose.ui.unit.sp
 import com.offline.snake.model.GameSettings
 import com.offline.snake.model.GameStatus
 import com.offline.snake.model.HighScoreStats
+import com.offline.snake.model.SavedGameSession
 import com.offline.snake.model.SnakeGameState
 import com.offline.snake.ui.theme.LocalSnakePalette
 
@@ -50,6 +51,9 @@ fun TopHud(
     settings: GameSettings,
     stats: HighScoreStats,
     isNewRecordLive: Boolean,
+    isRestoredSession: Boolean,
+    resumeCountdown: Int?,
+    savedGame: SavedGameSession?,
     onToggleSound: () -> Unit,
     onTogglePause: () -> Unit,
     onOpenBackup: () -> Unit,
@@ -255,18 +259,24 @@ fun TopHud(
                     )
                 }
             } else {
-                val hint = when (gameState.status) {
-                    GameStatus.READY -> "离线单机 · 滑动棋盘或点击方向键开始"
-                    GameStatus.PLAYING -> "已吃 ${gameState.applesEaten} 个苹果 · 离线运行中"
-                    GameStatus.PAUSED -> "游戏已暂停 · 点击继续恢复"
-                    GameStatus.GAME_OVER -> "本局结束 · 再来一局刷新纪录"
-                    GameStatus.VICTORY -> "恭喜！你已填满整个棋盘"
+                val hint = when {
+                    resumeCountdown != null -> "准备继续 · $resumeCountdown..."
+                    gameState.status == GameStatus.PAUSED && isRestoredSession ->
+                        "已载入上次残局 · 点击「继续残局」恢复对局"
+                    gameState.status == GameStatus.READY && savedGame != null ->
+                        "存在未完残局（${savedGame.mode.label} · ${savedGame.score}分）"
+                    gameState.status == GameStatus.READY -> "离线单机 · 滑动棋盘或点击方向键开始"
+                    gameState.status == GameStatus.PLAYING -> "已吃 ${gameState.applesEaten} 个苹果 · 离线运行中"
+                    gameState.status == GameStatus.PAUSED -> "游戏已暂停 · 残局已自动保存"
+                    gameState.status == GameStatus.GAME_OVER -> "本局结束 · 再来一局刷新纪录"
+                    gameState.status == GameStatus.VICTORY -> "恭喜！你已填满整个棋盘"
+                    else -> ""
                 }
                 Text(
                     text = hint,
-                    color = palette.textSecondary,
+                    color = if (resumeCountdown != null) palette.accent else palette.textSecondary,
                     fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium
+                    fontWeight = if (resumeCountdown != null) FontWeight.Bold else FontWeight.Medium
                 )
             }
         }
